@@ -248,7 +248,10 @@ def verify_pq_cosignatures(body, sigs):
 def verify_cosignatures(body, sigs):
     """Verify every cosignature line against the pinned witness keys.
 
-    Returns (verified, invalid, unknown, skipped, newest_ts, advisory_ok):
+    Returns (verified, verified_keys, invalid, unknown, skipped, newest_ts, advisory_ok):
+      verified_keys — set of distinct pinned PUBLIC KEYS behind `verified`.
+                 The quorum is counted over THIS, not over names, so two
+                 distinct names pinned to one key cannot count twice.
       verified — set of PINNED witness names with a valid cosignature. This is
                  the only set the quorum is counted over, matching /policy.
       invalid  — set of (name, reason) for pinned OR advisory witnesses whose
@@ -276,6 +279,7 @@ def verify_cosignatures(body, sigs):
             continue   # pinned wins; never let a config edit double-count a name
         advisory[name] = (kid, pub)
     verified, invalid, unknown, advisory_ok = set(), set(), set(), set()
+    verified_keys = set()   # distinct pinned PUBLIC KEYS behind verified names; the quorum is counted over these
     skipped = 0
     newest_ts = 0
     for name, raw in sigs:
@@ -300,10 +304,11 @@ def verify_cosignatures(body, sigs):
                 advisory_ok.add(name)   # verified, but carries no quorum weight
             else:
                 verified.add(name)
+                verified_keys.add(bytes(pub))
                 newest_ts = max(newest_ts, ts)
         except InvalidSignature:
             invalid.add((name, "signature did not verify"))
-    return verified, invalid, unknown, skipped, newest_ts, advisory_ok
+    return verified, verified_keys, invalid, unknown, skipped, newest_ts, advisory_ok
 
 
 # ── RFC 6962 consistency ──────────────────────────────────────────────
@@ -523,12 +528,13 @@ def main():
     sig_ok = verify_log_sig(body, sigs)
     if not sig_ok:
         problems.append("log signature INVALID on witnessed checkpoint")
-    verified, invalid, unknown, skipped, newest_ts, advisory_ok = verify_cosignatures(body, sigs)
+    verified, verified_keys, invalid, unknown, skipped, newest_ts, advisory_ok = verify_cosignatures(body, sigs)
     for name, reason in sorted(invalid):
         problems.append(f"witness cosignature INVALID: {name} ({reason})")
-    if len(verified) < QUORUM_MIN:
-        problems.append(f"verified witness cosignatures {len(verified)} < quorum_min {QUORUM_MIN}: "
-                        f"verified={sorted(verified)}")
+    if len(verified_keys) < QUORUM_MIN:
+        problems.append(f"verified witness keys {len(verified_keys)} < quorum_min {QUORUM_MIN}: "
+                        f"verified={sorted(verified)}" +
+                        (f" ({len(verified)} names collapse to {len(verified_keys)} keys)" if len(verified) != len(verified_keys) else ""))
     # freshness: witnessing prevents equivocation, not withholding — a fully
     # authenticated but FROZEN checkpoint (stale CDN cache, or a log that
     # stopped) looks identical to "no new activity" forever unless we check.
@@ -556,7 +562,7 @@ def main():
                      + (f"advisory_silent={sorted(set(parse_witness_vkey(v)[0] for v in ADVISORY_VKEYS) - advisory_ok)} "
                         if ADVISORY_VKEYS and set(parse_witness_vkey(v)[0] for v in ADVISORY_VKEYS) - advisory_ok else "")
                      + f"{pq_summary} cosig_age={stale_by}s")
-    authenticated = sig_ok and len(verified) >= QUORUM_MIN
+    authenticated = sig_ok and len(verified_keys) >= QUORUM_MIN
 
     old_size = state.get("size", 0)
     old_root = base64.b64decode(state["root"]) if "root" in state else b""
@@ -629,7 +635,10 @@ def main():
                            f"the log or its CDN served a leaf set inconsistent with the committed tree.",
                            ALERT_EMAIL, dry)
             else:
-                leaf_verified = True
+                # 27 Nov 2026: leaf_verified is set only AFTER every leaf has been matched against the
+                # watches. Setting it first let an exception inside the watch loop still advance the
+                # head, so watched leaves in that range were never reported. Reported by Sepehr
+                # Ghanbari (Ario).
                 for j, raw in enumerate(raws):
                     issuer = None
                     try:
@@ -639,6 +648,7 @@ def main():
                     for w in watches:
                         if leaf_matches(raw, issuer, w):
                             matches.append((old_size + j, w, issuer))
+                leaf_verified = True
         except Exception as e:
             problems.append(f"leaf fetch/verify error {old_size}->{size}: {e}")
             send_email("[markovian-monitor] ALERT",
@@ -655,10 +665,15 @@ def main():
         to = w.get("email") or ALERT_EMAIL
         lines = [f"  leaf {idx}  issuer={issuer}  {LOG_URL}/inclusion?leaf={idx}&size={size}"
                  for idx, issuer in hits]
-        send_email(f"[markovian-monitor] {len(hits)} new record(s) for watch: {label}",
+        sent = send_email(f"[markovian-monitor] {len(hits)} new record(s) for watch: {label}",
                    f"Watch {label!r} matched {len(hits)} leaf/leaves appended since the last check "
                    f"(tree {old_size} -> {size}):\n\n" + "\n".join(lines) +
                    f"\n\nIf any of these appends was not yours, reply to this email.", to, dry)
+        if not sent:
+            # 27 Nov 2026: a watch alert that could not be delivered must not consume the range.
+            # Keep the head where it was so the next run rechecks it (it may send that alert twice).
+            problems.append(f"watch alert for {label!r} not delivered; head held at {old_size} for retry")
+            leaf_verified = False
 
     # ── advance the head only past a checkpoint that is authenticated,
     # consistent, AND whose leaves reproduce the committed root. ──
